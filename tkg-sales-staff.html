@@ -204,14 +204,18 @@
     </div>
 
     <button class="choice" id="choice-namecard" onclick="chooseContact('namecard')">
-      <span class="ico">📇</span><span>Chụp hình namecard<div class="desc">Ảnh được lưu vào Google Drive, gắn với hoá đơn</div></span>
+      <span class="ico">📇</span><span>Chụp hình namecard<div class="desc">Tự đọc email + SĐT để gửi hoá đơn, ảnh lưu vào Drive</div></span>
     </button>
     <div class="panel card" id="panel-namecard">
       <input type="file" id="nc-file" accept="image/*" capture="environment" style="display:none;" onchange="onNamecardPicked(event)">
       <img id="nc-preview" class="photo-preview" style="display:none;" alt="Namecard">
       <button class="btn secondary" id="btn-nc-shoot" onclick="document.getElementById('nc-file').click()">📷 Mở camera</button>
-      <label>SĐT (không bắt buộc)</label>
-      <input type="tel" id="nc-phone" inputmode="numeric" placeholder="09xxxxxxxx">
+      <div id="nc-scan-status"></div>
+      <label>Email (gửi hoá đơn)</label>
+      <input type="email" id="nc-email" placeholder="Tự điền sau khi đọc namecard">
+      <div id="nc-email-alts"></div>
+      <label>SĐT</label>
+      <input type="tel" id="nc-phone" inputmode="numeric" placeholder="Tự điền sau khi đọc namecard">
     </div>
 
     <button class="choice" id="choice-skip" onclick="chooseContact('skip')">
@@ -263,6 +267,9 @@ let cart = {};                // { SKU: qty }
 let payMethod = "transfer";
 let contactType = null;       // 'phone' | 'namecard' | 'skip'
 let namecardDataUrl = null;
+let namecardFileId = null;    // ảnh đã lưu Drive khi quét, dùng lại lúc tạo đơn
+let scanToken = 0;            // bỏ qua kết quả quét cũ nếu staff chụp lại
+let scanning = false;
 let currentBill = null;       // { invoiceId, total, items, method, status }
 
 // ---- networking ----
@@ -369,6 +376,7 @@ async function startSale() {
   cart = {};
   contactType = null;
   namecardDataUrl = null;
+  namecardFileId = null;
   currentBill = null;
   selectPayMethod("transfer");
   renderCart();
@@ -415,7 +423,9 @@ function goToContact() {
   // reset bước 2
   contactType = null;
   namecardDataUrl = null;
-  ["c-phone", "c-name", "c-email", "nc-phone"].forEach(id => $(id).value = "");
+  namecardFileId = null; scanning = false; scanToken++;
+  ["c-phone", "c-name", "c-email", "nc-phone", "nc-email"].forEach(id => $(id).value = "");
+  $("nc-scan-status").innerHTML = ""; $("nc-email-alts").innerHTML = "";
   $("c-phone-info").innerHTML = "";
   $("contact-error").innerHTML = "";
   $("nc-preview").style.display = "none";
@@ -437,7 +447,7 @@ function chooseContact(type) {
   $("panel-phone").classList.toggle("active", type === "phone");
   $("panel-namecard").classList.toggle("active", type === "namecard");
   $("contact-error").innerHTML = "";
-  $("btn-create").disabled = false;
+  $("btn-create").disabled = (type === "namecard" && scanning);
   if (type === "phone") setTimeout(() => $("c-phone").focus(), 50);
   if (type === "namecard" && !namecardDataUrl) $("nc-file").click();
 }
@@ -460,11 +470,40 @@ async function onNamecardPicked(e) {
     $("nc-preview").src = namecardDataUrl;
     $("nc-preview").style.display = "block";
     $("btn-nc-shoot").textContent = "📷 Chụp lại";
+    scanNamecard();
   } catch (err) {
     console.error(err);
     $("contact-error").innerHTML = `<div class="banner bad">Không đọc được ảnh, thử chụp lại.</div>`;
   }
 }
+async function scanNamecard() {
+  const token = ++scanToken;
+  namecardFileId = null;
+  scanning = true;
+  $("btn-create").disabled = true;
+  $("nc-email-alts").innerHTML = "";
+  $("nc-scan-status").innerHTML = `<div class="banner warn">⏳ Đang đọc namecard...</div>`;
+  const r = await apiPost("scanNamecard", { image: namecardDataUrl });
+  if (token !== scanToken) return; // đã chụp lại ảnh khác
+  scanning = false;
+  $("btn-create").disabled = contactType === null;
+  if (!r.ok) {
+    // lỗi mạng: vẫn ra bill được, ảnh sẽ gửi kèm khi tạo đơn
+    $("nc-scan-status").innerHTML = `<div class="banner warn">Không đọc được namecard (${esc(r.error || "lỗi")}). Nhập email tay nếu khách muốn nhận hoá đơn.</div>`;
+    return;
+  }
+  namecardFileId = r.fileId;
+  if (r.email) $("nc-email").value = r.email;
+  if (r.phone && !$("nc-phone").value) $("nc-phone").value = r.phone;
+  if (r.emails && r.emails.length > 1) {
+    $("nc-email-alts").innerHTML = `<p class="hint">Email khác trên card: ` +
+      r.emails.slice(1).map(e => `<a href="#" onclick="$('nc-email').value='${esc(e)}';return false;">${esc(e)}</a>`).join(" · ") + `</p>`;
+  }
+  $("nc-scan-status").innerHTML = r.email
+    ? `<div class="banner ok">✅ Đã đọc được email. Đọc lại cho khách xác nhận trước khi ra bill.</div>`
+    : `<div class="banner warn">${r.ocr ? "Không thấy email trên card" : "Chưa đọc được chữ (" + esc(r.error || "") + ")"} — nhập tay nếu khách muốn nhận hoá đơn.</div>`;
+}
+
 // Thu nhỏ ảnh trước khi gửi (ảnh điện thoại 3–5MB → ~200KB) để upload nhanh qua 4G.
 function compressImage(file, maxDim, quality) {
   return new Promise((resolve, reject) => {
@@ -499,11 +538,15 @@ async function createOrder() {
     contact = { type: "phone", phone, name: $("c-name").value.trim(), email };
   } else if (contactType === "namecard") {
     if (!namecardDataUrl) { err("Chưa có ảnh namecard — bấm Mở camera."); return; }
-    contact = { type: "namecard", image: namecardDataUrl, phone: $("nc-phone").value.trim() };
+    if (scanning) { err("Đang đọc namecard, đợi vài giây."); return; }
+    const email = $("nc-email").value.trim();
+    if (email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { err("Email không hợp lệ — sửa lại hoặc xoá trống."); return; }
+    contact = { type: "namecard", phone: $("nc-phone").value.trim(), email };
+    if (namecardFileId) contact.fileId = namecardFileId; else contact.image = namecardDataUrl;
   } else if (contactType !== "skip") { err("Chọn 1 trong 3 lựa chọn."); return; }
 
   const items = PRODUCTS.filter(p => (cart[p.sku] || 0) > 0).map(p => ({ sku: p.sku, qty: cart[p.sku] }));
-  setBusy(btn, true, contactType === "namecard" ? "Đang tải ảnh..." : "Đang tạo...");
+  setBusy(btn, true, (contactType === "namecard" && !namecardFileId) ? "Đang tải ảnh..." : "Đang tạo...");
 
   const r = await apiPost("createOrder", {
     staffId: currentStaff.id, staffName: currentStaff.name, payMethod, items, contact,
